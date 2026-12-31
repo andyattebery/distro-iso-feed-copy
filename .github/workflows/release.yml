@@ -1,0 +1,63 @@
+name: release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # Privileged, because the tests make an exFAT file system in an image file and mount it.
+    container:
+      image: ubuntu:22.04
+      options: --privileged
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: install what the script and its tests need
+        run: |
+          apt-get -qq update
+          apt-get -qq install -y shellcheck rsync jq curl unzip bzip2 xz-utils zip procps exfat-fuse exfatprogs > /dev/null
+
+      - name: shellcheck
+        run: shellcheck -S style distro-iso-feed-copy tests/run-tests.sh tests/stand-ins/*
+
+      # --exfat fails if the drive would only be a stand-in.
+      - name: tests
+        run: tests/run-tests.sh --exfat
+
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # Fails the release if the stamp didn't take, rather than shipping 'dev'.
+      - name: stamp version
+        run: |
+          sed -i "s|^VERSION='dev'\$|VERSION='${GITHUB_REF_NAME}'|" distro-iso-feed-copy
+          got=$(./distro-iso-feed-copy --version)
+          want="distro-iso-feed-copy ${GITHUB_REF_NAME}"
+          [ "$got" = "$want" ] || { echo "stamp failed: got '$got', want '$want'"; exit 1; }
+
+      - name: create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            distro-iso-feed-copy \
+            --verify-tag \
+            --generate-notes \
+            --title "$GITHUB_REF_NAME"

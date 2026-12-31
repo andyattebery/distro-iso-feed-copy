@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# The real rsync. The file "slow" has a speed in KB/s, so that a test can step in during the copy.
+slow=()
+[[ ! -e $CASE/slow ]] || slow=(--bwlimit="$(< "$CASE/slow")")
+exec /usr/bin/rsync "${slow[@]}" "$@"

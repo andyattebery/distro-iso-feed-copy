@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# findmnt --mountpoint FOLDER, and findmnt --source DEVICE, which finds something with the file "mounted-elsewhere".
+[[ ! $REAL ]] || exec /usr/bin/findmnt "$@"
+case $1 in
+  --mountpoint) [[ -e $CASE/mounted && $(< "$CASE/mounted") == "$2" ]] ;;
+  --source) [[ -e $CASE/mounted-elsewhere ]] ;;
+esac

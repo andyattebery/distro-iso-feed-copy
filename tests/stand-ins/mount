@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# mount [-t TYPE] DEVICE FOLDER. Without a real drive, DEVICE is a folder, and it's moved to FOLDER: whatever is deleted there is gone.
+echo "${!#}" >> "$CASE/mounts"
+[[ ! $REAL ]] || exec /usr/bin/mount "$@"
+rmdir "${!#}" && mv "$(readlink -f "${@: -2:1}")" "${!#}" && echo "${!#}" > "$CASE/mounted"

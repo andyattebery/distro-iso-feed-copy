@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# umount FOLDER. Moves the folder back. With the file "umount-fails" it fails as umount does while a file is open.
+[[ ! -e $CASE/umount-fails ]] || { echo "umount: $1: target is busy." >&2; exit 32; }
+[[ ! $REAL ]] || exec /usr/bin/umount "$@"
+mv "$1" "$CASE/drive" && mkdir "$1" && rm "$CASE/mounted"

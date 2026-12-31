@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Writes down its arguments and its stdin, and sends nothing. With the file "offline" it fails as curl does without a network.
+printf '%s\n' "$@" >> "$CASE/curl.args"
+cat >> "$CASE/curl.stdin"
+[[ ! -e $CASE/offline ]] || { echo "curl: (7) Failed to connect to api.pushover.net port 443" >&2; exit 7; }

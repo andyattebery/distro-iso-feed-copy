@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Keeps the ISOs of chosen distros on a USB drive current. distro-iso-feed-downloader's state.json says which file belongs to which name.
+# rsync does the copying and the deleting.
+set -euo pipefail
+
+VERSION='dev'
+
+config=/etc/distro-iso-feed-copy.env message=true
+while (($#)); do
+  case $1 in
+    -c | --config) config=${2:?}; shift ;;
+    -q | --quiet) message=false ;;
+    --version) echo "distro-iso-feed-copy $VERSION"; exit ;;
+    *) echo "usage: distro-iso-feed-copy [-c FILE] [-q] [--version]" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+SOURCE='' DRIVE='' DISTROS='' FILE_SYSTEM='' FOLDER=distro-iso-feed PUSHOVER_TOKEN='' PUSHOVER_USER=''
+[[ -r $config ]] || { echo "can't read $config" >&2; exit 2; }
+# shellcheck source=/dev/null
+. "$config"
+STATE=${STATE:-$SOURCE/.state/state.json}
+# rsync deletes whatever isn't on the list in FOLDER, so that has to be a plain folder name: never empty, "." or a path.
+if [[ ! $SOURCE || ! $DRIVE || ! ${DISTROS//[[:space:]]/} || ! $FOLDER =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  echo "$config needs SOURCE, DRIVE, DISTROS, and a plain name as FOLDER" >&2; exit 2
+fi
+
+exec 9> "${LOCK:-/run/lock/distro-iso-feed-copy.lock}"
+flock 9 # one run at a time, the next one waits
+
+[[ -e $DRIVE ]] || { echo "not connected: $DRIVE" >&2; exit 3; }
+
+notify() { # title, text
+  printf '%s\n%s\n' "$1" "$2"
+  [[ $message == true && $PUSHOVER_TOKEN && $PUSHOVER_USER ]] || return 0
+  # The two keys go in through stdin, so that they don't show in the process list.
+  curl --fail --silent --show-error --max-time 60 --retry 3 --retry-delay 5 --output /dev/null --config - \
+    --form-string "title=$1" --form-string "message=${2:0:1024}" https://api.pushover.net/1/messages.json <<EOF
+form-string = "token=$PUSHOVER_TOKEN"
+form-string = "user=$PUSHOVER_USER"
+EOF
+}
+unmount() { ! findmnt --mountpoint "$drive" > /dev/null || umount "$drive"; }
+fail() { unmount || true; notify 'ISO drive: a problem' "$1" || true; exit 1; }
+
+# Two folders on purpose. The one the drive is mounted on is only removed with rmdir, which can't delete anything on the drive.
+drive=$(mktemp -d /run/distro-iso-feed-copy.XXXXXX)
+want=$(mktemp -d /var/tmp/distro-iso-feed-copy.XXXXXX)
+trap 'unmount && rmdir "$drive"; rm -r "$want"' EXIT
+trap 'fail "the script stopped at line $LINENO"' ERR
+
+! findmnt --source "$(readlink -f "$DRIVE")" > /dev/null || fail "$DRIVE is already mounted"
+# Without the lock's descriptor: a FUSE file system leaves a process behind that would hold it.
+mount ${FILE_SYSTEM:+-t "$FILE_SYSTEM"} "$DRIVE" "$drive" 9>&- || fail "$DRIVE couldn't be mounted"
+jq --exit-status '.schema == 1' "$STATE" > /dev/null || fail "can't use $STATE"
+
+# $want becomes the folder as it should be: links to the ISOs, and unpacked images.
+problems='' waiting='' total=0 new=0 keep=()
+while read -r name; do
+  if ! IFS=$'\t' read -r file size version < <(jq --raw-output --arg name "$name" \
+    '.variants[$name] // empty | [.filename, .size_on_disk, .version] | @tsv' "$STATE"); then
+    problems+="$name isn't one of the downloaded distros"$'\n'; continue
+  fi
+  if [[ $(stat -c %s "$SOURCE/$file" 2> /dev/null) != "$size" ]]; then
+    waiting+=" $name"; continue # the downloader is replacing it, and asks for a copy when it's done
+  fi
+  packed='' target=$file
+  case $file in *.zip | *.gz | *.bz2 | *.xz) packed=${file##*.} target=${file%.*} ;; esac
+  # A rolling image keeps its file name. With the version in the name, a new version is a new file.
+  [[ $target == *"$version"* ]] || target=${target%.*}_$version.${target##*.}
+  # Unpacking onto a link would write into the ISO it points to.
+  if [[ -e $want/$target || -L $want/$target ]]; then
+    problems+="$name would have the same file name as another one: $target"$'\n'; continue
+  fi
+  there=$(stat -c %s "$drive/$FOLDER/$target" 2> /dev/null || echo 0)
+  if [[ ! $packed ]]; then
+    ln -s "$SOURCE/$file" "$want/$target"
+  elif ((there)); then
+    size=$there keep+=(--filter="protect /$target") # unpacked in an earlier run
+  elif case $packed in
+    zip) unzip -p "$SOURCE/$file" '*.iso' ;;
+    gz) gzip -dc "$SOURCE/$file" ;;
+    bz2) bzip2 -dc "$SOURCE/$file" ;;
+    xz) xz -dc "$SOURCE/$file" ;;
+  esac < /dev/null > "$want/$target"; then
+    size=$(stat -c %s "$want/$target")
+  else
+    rm "$want/$target"; problems+="$file couldn't be unpacked"$'\n'; continue
+  fi
+  total=$((total + size))
+  ((there == size)) || new=$((new + size))
+done < <(tr -s '[:space:]' '\n' <<< "$DISTROS" | sed '/^$/d' | sort -u)
+
+held=0
+[[ ! -d $drive/$FOLDER ]] || held=$(du -sb "$drive/$FOLDER" | cut -f 1)
+free=$(df --output=avail -B1 "$drive" | tail -n 1)
+((total <= free + held)) ||
+  fail "the list needs $(numfmt --to=si "$total")B, and the drive has room for $(numfmt --to=si $((free + held)))B"
+
+# An old version goes once the new one is there. While a name is unknown (it could be a typo) or being replaced, nothing goes. But if the new
+# ones don't fit beside the old ones, the old ones go first.
+delete=(--delete-after)
+[[ ! $problems && ! $waiting ]] || delete=()
+((new < free)) || delete=(--delete-before)
+mkdir -p "$drive/$FOLDER"
+# --fsync: a file only gets its name once the drive has all of it.
+changes=$(rsync --recursive --copy-links --size-only --fsync --out-format='%o %n' "${keep[@]}" "${delete[@]}" "$want/" "$drive/$FOLDER/") ||
+  problems+="rsync stopped with code $?"$'\n'
+last='You can unplug the drive.'
+unmount || { problems+="the drive couldn't be unmounted"$'\n'; last="Don't unplug the drive yet."; }
+
+copied=$(sed -n 's/^send \([^.].*[^/]\)$/\1/p' <<< "$changes")
+deleted=$(sed -n 's/^del\. \([^.].*[^/]\)$/\1/p' <<< "$changes")
+title='ISO drive is up to date'
+[[ ! $copied && ! $deleted ]] || title='ISO drive updated'
+[[ ! $waiting ]] || title='ISO drive: not complete yet'
+[[ ! $problems ]] || title='ISO drive: a problem'
+notify "$title" "$problems${copied:+Copied:
+$copied
+}${deleted:+Deleted:
+$deleted
+}${waiting:+Not copied, because the downloader is probably replacing it right now:$waiting
+}$last" || exit 1
+[[ ! $problems ]] || exit 1

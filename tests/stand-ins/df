@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# df --output=avail -B1 FOLDER: what is left of 300 MB.
+[[ ! $REAL ]] || exec /usr/bin/df "$@"
+printf 'Avail\n%d\n' "$((300000000 - $(du -sb "${!#}" | cut -f 1)))"
